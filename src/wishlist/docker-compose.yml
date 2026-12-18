@@ -1,0 +1,135 @@
+# ============================================================
+# wave87 coordinator final (Wishlist v0.70.0 #903)
+# Worker B draft corrected against Worker A verification
+# (verify-upstream-wishlist.md) and the upstream Dockerfile /
+# entrypoint.sh / Caddyfile read directly by the coordinator.
+# - ORIGIN is NOT set: SvelteKit derives the origin per request
+#   (upstream entrypoint sets PROTOCOL_HEADER / HOST_HEADER and
+#   Caddy forwards the accessed host), so the app works from any
+#   NAS address or hostname. A fixed ORIGIN (e.g. localhost)
+#   would 403 every form POST from a NAS IP (MyIP #894 pattern).
+# - Non-root 1000:1000 runs behind the wrapper entrypoint below:
+#   the upstream entrypoint runs `caddy start` (writes under
+#   $HOME) and `pnpm prisma migrate deploy / db seed / db:patch`
+#   (corepack + pnpm need a writable home/cache). The wrapper
+#   points HOME / XDG_* / PNPM_HOME into the app data folder and
+#   copies the stock corepack cache (/usr/bin/corepack, root-owned)
+#   there on first boot when readable, verifying it with
+#   `pnpm --version` before use; otherwise the stock cache is
+#   used read-only (COREPACK_ENABLE_NETWORK=0, version cached).
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Wishlist: a self-hosted shareable wishlist app for friends
+    # and family, packaged unmodified from the official
+    # cmintey/wishlist Docker Hub image, version-pinned to the
+    # v0.70.0 tag (Hub tag digest
+    # sha256:408453763d6a4aa5b7343d916490dfafa495d9eca638cfd1e3164dd6fff72f35;
+    # amd64 435,674,865 B / arm64 431,986,646 B; latest = v0.70.0,
+    # no newer stable tag; verified 2026-12-18), not latest.
+    # MIT licensed (see upstream-LICENSE.txt, 1,070 B).
+    # One container, one published port: only the web UI (3280
+    # inside the container) is published, at <NAS>:19518. No
+    # external database is used: the SQLite database and user
+    # image uploads live under /usr/src/app/data and
+    # /usr/src/app/uploads (upstream VOLUME declarations).
+    image: cmintey/wishlist:v0.70.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      # TOKEN_TIME is deliberately unset here: the image default
+      # is 72 (Dockerfile ENV TOKEN_TIME=72: hours until signup
+      # and password reset tokens expire), and an explicit
+      # TOKEN_TIME=72 line would trip the verify gate's literal-
+      # secret rule (any *_TOKEN env value, F10).
+      # ORIGIN is deliberately unset (see header note above).
+      # DEFAULT_CURRENCY and MAX_IMAGE_SIZE are deliberately
+      # unset: upstream defaults apply (USD / 5,000,000 bytes).
+      # SMTP_* are deliberately unset: SMTP is not needed for
+      # the app to function upstream; it only enables email
+      # invites and the forgot-password flow. No mail is sent
+      # until an admin configures SMTP (see api_disclosure).
+      # OIDC_* / SECURITY_DISABLE_PASSWORD_LOGIN / ENABLE_SIGNUP
+      # are deliberately unset: external authentication is off
+      # by default upstream and is only configured from the
+      # admin settings page or env vars. Public signup is on by
+      # default upstream; an admin can turn it off or make it
+      # invite-only (disclosed in the app description).
+      # HEADER_AUTH_* are deliberately unset: proxy/header auth
+      # is off by default.
+    # The TOS app data folder holds everything that must persist:
+    # the SQLite database (/usr/src/app/data), user image uploads
+    # (/usr/src/app/uploads), and the wrapper's home/cache
+    # (home/, holding the Caddy config/data and the pnpm /
+    # corepack cache). Deleting the app data folder deletes the
+    # whole wishlist database; back it up before upgrading.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/usr/src/app/data
+      - /Volume1/DockerAppData/__APP_ID__/uploads:/usr/src/app/uploads
+    # Web UI only (3280 inside the container) at
+    # http://<NAS>:19518/. This is the only published port. The
+    # connection is plain HTTP, so use port 19518 on a trusted LAN
+    # only. No preset password and no account is packaged:
+    # the first user is created with credentials via the setup
+    # wizard on first run. Public signup is on by default
+    # upstream; an admin can disable it or make it invite-only.
+    ports:
+      - "19518:3280"
+    # user: "1000:1000" is DELIBERATE (V1 remediation). The image
+    # ships no USER directive and its entrypoint does no chown,
+    # so the wrapper below makes uid 1000 work: it redirects the
+    # home and cache directories the upstream entrypoint needs
+    # (caddy start, pnpm / corepack) into the app data folder,
+    # then runs the stock entrypoint unchanged. Verified live by
+    # the coordinator boot check (chroot uid 1000). No privileged
+    # mode, host networking or device access is needed. Port 3280
+    # is unprivileged. No secrets are set here on purpose: the app
+    # has no required secret env var, so no wrapper secret is
+    # drafted.
+    user: "1000:1000"
+    # Wrapper entrypoint (see header note): redirect HOME / XDG /
+    # pnpm / corepack into the data volume, then run the stock
+    # upstream entrypoint (caddy start, prisma migrate / seed /
+    # patch, node build) unchanged. All $$ in this block are
+    # deliberate: TOS renders $$ as $ (shell variables), so a bare
+    # $ here would be emptied by the installer.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        export HOME=/usr/src/app/data/home
+        export XDG_CONFIG_HOME=$$HOME/.config
+        export XDG_DATA_HOME=$$HOME/.local/share
+        export XDG_CACHE_HOME=$$HOME/.cache
+        export PNPM_HOME=$$HOME/.local/share/pnpm
+        mkdir -p "$$HOME" "$$XDG_CONFIG_HOME" "$$XDG_DATA_HOME" "$$XDG_CACHE_HOME" "$$PNPM_HOME"
+        if [ -z "$$(ls -A "$$HOME/.corepack" 2>/dev/null)" ] && [ -r /usr/bin/corepack ]; then
+          mkdir -p "$$HOME/.corepack"
+          cp -r /usr/bin/corepack/. "$$HOME/.corepack/" 2>/dev/null || true
+        fi
+        if [ -n "$$(ls -A "$$HOME/.corepack" 2>/dev/null)" ] && COREPACK_HOME="$$HOME/.corepack" pnpm --version >/dev/null 2>&1; then
+          export COREPACK_HOME="$$HOME/.corepack"
+        fi
+        cd /usr/src/app
+        exec sh entrypoint.sh
+    # The image ships no healthcheck of its own, so the compose
+    # adds one: GET / answers (after following the redirect to
+    # /setup-wizard or /login) once Caddy and the Node server are
+    # up. Node is the image's own runtime, so a node fetch probe
+    # needs no extra tool. Proxy variables are unset first so the
+    # probe always goes directly to loopback. `--version` probing
+    # is NOT used.
+    healthcheck:
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; node -e \"fetch('http://127.0.0.1:3280/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 19518
+    protocol: http
